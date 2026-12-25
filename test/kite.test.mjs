@@ -283,9 +283,10 @@ function makeHostHarness(options = {}) {
     }
   } else {
     connection = {
-      requestRejection: () => {
+      admit() { return options.rejection },
+      requestRejection() {
         authCalls.requestRejection += 1
-        return options.rejection
+        return this.admit()
       },
     }
   }
@@ -341,7 +342,7 @@ function mockRes() {
       for (const [key, value] of Object.entries(headers || {})) this.headers[key.toLowerCase()] = value
     },
     write(chunk) { this.body += String(chunk); return true },
-    end(chunk) { if (chunk !== undefined) this.body += String(chunk) },
+    end(chunk) { if (chunk !== undefined) this.body += String(chunk); this.ended = true },
   }
 }
 
@@ -399,6 +400,8 @@ test('鉴权契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 
       { peer: {}, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { principal: { kind: 'user' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
     ]
     for (const item of cases) {
       const res = await callHost(env.route, 'GET', '/dsh-kite/api/config', undefined, { mode: 'new', peer: item.peer })
@@ -481,5 +484,40 @@ test('鉴权契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fai
     assertJsonAuthError(await callHost(throwingGetter.route, 'GET', '/dsh-kite/api/config'), 403, /trust check failed/i)
   } finally {
     throwingGetter.dispose()
+  }
+})
+
+test('鉴权契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
+  for (const status of [200, 399, 600, 999, '401', NaN]) {
+    const env = makeHostHarness({ rejection: status })
+    try {
+      const res = await callHost(env.route, 'GET', '/dsh-kite/api/config')
+      assertJsonAuthError(res, 403, /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+})
+
+test('鉴权契约：新宿主 owner peer 中止后结束 SSE 并移除订阅', async () => {
+  const env = makeHostHarness({ mode: 'new' })
+  try {
+    const ac = new AbortController()
+    const peer = { principal: { kind: 'owner' }, signal: ac.signal }
+    const req = mockReq('GET', '/dsh-kite/api/stream')
+    const res = mockRes()
+    await env.route.handler(req, res, peer)
+    assert.equal(res.status, 200)
+    assert.match(res.body, /"type":"state"/)
+    assert.equal(res.ended, undefined)
+    ac.abort()
+    assert.equal(res.ended, true, 'peer 撤销后应结束 SSE 响应')
+    const before = res.body.length
+    const pushed = await callHost(env.route, 'POST', '/dsh-kite/api/test', { kind: 'turn', magnitude: 0.5 }, { mode: 'new', peer: ownerPeer() })
+    assert.equal(pushed.status, 200)
+    assert.equal(res.body.length, before, '撤销后的订阅不应再收到帧')
+  } finally {
+    env.dispose()
   }
 })
