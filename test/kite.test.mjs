@@ -266,3 +266,258 @@ test('引擎模块：node 侧可加载，smoothNoise 确定性', () => {
   assert.equal(a, b)
   assert.ok(Math.abs(a) <= 1.01)
 })
+
+// ── 宿主：DSH 0.3 鉴权契约（auth:'required' + owner peer，旧宿主回退）──────
+
+function makeHostHarness(options = {}) {
+  const routes = []
+  const cleanups = []
+  const authCalls = { requestRejection: 0, admit: 0 }
+  let connection
+  if (Object.prototype.hasOwnProperty.call(options, 'connection')) {
+    connection = options.connection
+  } else if (options.mode === 'new') {
+    connection = {
+      requestRejection: () => { authCalls.requestRejection += 1; return 403 },
+      admit: () => { authCalls.admit += 1; return { rejection: 403 } },
+    }
+  } else {
+    connection = {
+      admit() { return options.rejection },
+      requestRejection() {
+        authCalls.requestRejection += 1
+        return this.admit()
+      },
+    }
+  }
+  const ctx = {
+    storageDomain: {
+      open: async () => ({
+        table: () => ({ get: () => null, put: async () => {} }),
+        close: async () => {},
+      }),
+    },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    effect: (fn) => {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    },
+    on: () => () => {},
+    logger: { info() {}, warn() {} },
+  }
+  if (connection !== undefined) ctx.connection = connection
+  Host.apply(ctx)
+  const route = routes.find((item) => item.path === '/dsh-kite/api')
+  assert.ok(route, 'API route must be registered')
+  return { route, ctx, getAuthCalls: () => ({ ...authCalls }), dispose: () => { for (const cleanup of cleanups) try { cleanup() } catch {} } }
+}
+
+function mockReq(method, url, body) {
+  const handlers = {}
+  const req = {
+    method,
+    url,
+    headers: {},
+    on(event, fn) { handlers[event] = fn; return this },
+    emit(event, ...args) { if (handlers[event]) handlers[event](...args) },
+    destroy() {},
+  }
+  queueMicrotask(() => {
+    if (body !== undefined && handlers.data) {
+      handlers.data(Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)))
+    }
+    if (handlers.end) handlers.end()
+  })
+  return req
+}
+
+function mockRes() {
+  return {
+    status: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers) {
+      this.status = status
+      this.headers = {}
+      for (const [key, value] of Object.entries(headers || {})) this.headers[key.toLowerCase()] = value
+    },
+    write(chunk) { this.body += String(chunk); return true },
+    end(chunk) { if (chunk !== undefined) this.body += String(chunk); this.ended = true },
+  }
+}
+
+async function callHost(route, method, url, body, options = {}) {
+  const req = mockReq(method, url, body)
+  const res = mockRes()
+  if (options.mode === 'new') await route.handler(req, res, options.peer)
+  else await route.handler(req, res)
+  let json = null
+  if (res.body) {
+    try { json = JSON.parse(res.body) } catch { /* 原始体断言 */ }
+  }
+  return { status: res.status, headers: res.headers, rawBody: res.body, json }
+}
+
+const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
+
+function assertJsonAuthError(res, status, pattern) {
+  assert.equal(res.status, status)
+  assert.match(res.headers['content-type'] || '', /^application\/json/)
+  assert.match(res.headers['cache-control'] || '', /no-store/)
+  assert.notEqual(res.rawBody, '', '拒绝响应必须是非空 JSON')
+  assert.equal(typeof res.json.error, 'string')
+  assert.ok(res.json.error.length > 0)
+  if (pattern) assert.match(res.json.error, pattern)
+}
+
+test('鉴权契约：路由声明 auth required，新宿主 owner peer 放行且不触碰旧 connection API', async () => {
+  const env = makeHostHarness({ mode: 'new' })
+  try {
+    assert.equal(env.route.auth, 'required')
+    assert.equal(env.route.kind, 'prefix')
+
+    const read = await callHost(env.route, 'GET', '/dsh-kite/api/config', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(read.status, 200)
+    assert.equal(typeof read.json.intensity, 'number')
+
+    const saved = await callHost(env.route, 'POST', '/dsh-kite/api/config', { intensity: 1.8, lineColor: '#FF88AA' }, { mode: 'new', peer: ownerPeer() })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.json.intensity, 1.8)
+    assert.equal(saved.json.lineColor, '#ff88aa')
+
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('鉴权契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 403/401', async () => {
+  const env = makeHostHarness({ mode: 'new' })
+  try {
+    const cases = [
+      { peer: undefined, status: 403, pattern: /peer/i },
+      { peer: null, status: 403, pattern: /peer/i },
+      { peer: {}, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { principal: { kind: 'user' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
+    ]
+    for (const item of cases) {
+      const res = await callHost(env.route, 'GET', '/dsh-kite/api/config', undefined, { mode: 'new', peer: item.peer })
+      assertJsonAuthError(res, item.status, item.pattern)
+    }
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('鉴权契约：新宿主下 connection getter 抛错也不影响 owner peer', async () => {
+  const env = makeHostHarness({ mode: 'new' })
+  try {
+    Object.defineProperty(env.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    const res = await callHost(env.route, 'GET', '/dsh-kite/api/config', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(res.status, 200)
+  } finally {
+    env.dispose()
+  }
+})
+
+test('鉴权契约：旧宿主 requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
+  for (const status of [401, 403, 503]) {
+    const env = makeHostHarness({ rejection: status })
+    try {
+      const res = await callHost(env.route, 'GET', '/dsh-kite/api/config')
+      assertJsonAuthError(res, status, status === 401 ? /unauthorized/i : status === 503 ? /unavailable/i : /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+  const allowed = makeHostHarness({ rejection: undefined })
+  try {
+    const ok = await callHost(allowed.route, 'GET', '/dsh-kite/api/config')
+    assert.equal(ok.status, 200)
+    assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
+  } finally {
+    allowed.dispose()
+  }
+})
+
+test('鉴权契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail-closed 403 JSON', async () => {
+  for (const connection of [undefined, null, {}, { requestRejection: 'not-a-function' }]) {
+    const env = makeHostHarness({ connection })
+    try {
+      const res = await callHost(env.route, 'GET', '/dsh-kite/api/config')
+      assert.equal(res.status, 200)
+    } finally {
+      env.dispose()
+    }
+  }
+
+  const admitOnly = makeHostHarness({ connection: { admit: () => ({ rejection: 403 }) } })
+  try {
+    assertJsonAuthError(await callHost(admitOnly.route, 'GET', '/dsh-kite/api/config'), 403, /peer/i)
+  } finally {
+    admitOnly.dispose()
+  }
+
+  const throwingCall = makeHostHarness({
+    connection: { requestRejection: () => { throw new Error('trust service exploded') } },
+  })
+  try {
+    assertJsonAuthError(await callHost(throwingCall.route, 'GET', '/dsh-kite/api/config'), 403, /trust check failed/i)
+  } finally {
+    throwingCall.dispose()
+  }
+
+  const throwingGetter = makeHostHarness()
+  try {
+    Object.defineProperty(throwingGetter.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    assertJsonAuthError(await callHost(throwingGetter.route, 'GET', '/dsh-kite/api/config'), 403, /trust check failed/i)
+  } finally {
+    throwingGetter.dispose()
+  }
+})
+
+test('鉴权契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
+  for (const status of [200, 302, 399, 600, 999, '401', NaN, null, true, false, 0]) {
+    const env = makeHostHarness({ rejection: status })
+    try {
+      const res = await callHost(env.route, 'GET', '/dsh-kite/api/config')
+      assertJsonAuthError(res, 403, /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+})
+
+test('鉴权契约：新宿主 owner peer 中止后结束 SSE 并移除订阅', async () => {
+  const env = makeHostHarness({ mode: 'new' })
+  try {
+    const ac = new AbortController()
+    const peer = { principal: { kind: 'owner' }, signal: ac.signal }
+    const req = mockReq('GET', '/dsh-kite/api/stream')
+    const res = mockRes()
+    await env.route.handler(req, res, peer)
+    assert.equal(res.status, 200)
+    assert.match(res.body, /"type":"state"/)
+    assert.equal(res.ended, undefined)
+    ac.abort()
+    assert.equal(res.ended, true, 'peer 撤销后应结束 SSE 响应')
+    const before = res.body.length
+    const pushed = await callHost(env.route, 'POST', '/dsh-kite/api/test', { kind: 'turn', magnitude: 0.5 }, { mode: 'new', peer: ownerPeer() })
+    assert.equal(pushed.status, 200)
+    assert.equal(res.body.length, before, '撤销后的订阅不应再收到帧')
+  } finally {
+    env.dispose()
+  }
+})
