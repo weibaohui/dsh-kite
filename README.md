@@ -150,7 +150,7 @@ dsh-event-hub 枢纽单连接  ──→            PluginKit.connectEvents 订�
 
 ```bash
 npm run check          # 语法检查
-npm test               # 13 项离线测试(卡组完整性/洗牌袋/缩放/宿主契约/存根渲染)
+npm test               # 20 项离线测试(卡组完整性/洗牌袋/缩放/宿主契约/存根渲染)
 npm run build:client   # kite-cards + kit client + kite-engine + index → client/bundle.js
 ```
 
